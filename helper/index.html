@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>foobar2000 Remote Mirror</title>
+<style>
+body{margin:0;background:#17191c;color:#eee;font:15px system-ui}header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px 18px;background:#25282d}button{font:inherit;border:1px solid #616771;border-radius:6px;background:#353b44;color:white;padding:8px 14px;cursor:pointer}#status{color:#b6c9e1}main{overflow:auto;padding:8px}img{display:block;max-width:100%;height:auto;outline:none;touch-action:pan-x pan-y}body.actual img{max-width:none}footer{padding:8px 18px;color:#aeb4bc;font-size:13px}#volume{width:90px}
+</style>
+<header><strong>foobar2000</strong><span id="status">Connecting…</span><button id="audio">Enable sound</button><label>Volume <input id="volume" type="range" min="0" max="1" value="0.8" step="0.01"></label><button id="size">Actual size</button><button id="full">Fullscreen</button><button id="retry">Reconnect</button></header>
+<main><img id="screen" tabindex="0" draggable="false" alt="Waiting for the foobar2000 window"></main><footer>Tap to click. Double tap to open or play. Drag sliders with your mouse. You can use other apps on the main PC. Keep Windows unlocked and foobar2000 restored (not minimized).<br><input id="text" placeholder="Type into the selected foobar2000 field" aria-label="Remote text"><button id="sendText">Send text</button><button id="scrollUp">Scroll up</button><button id="scrollDown">Scroll down</button></footer>
+<script>
+'use strict';
+const screen=document.getElementById('screen'),status=document.getElementById('status'),audioButton=document.getElementById('audio');
+let token=location.hash.slice(1)||sessionStorage.getItem('mirror-token')||'';
+if(token){sessionStorage.setItem('mirror-token',token);history.replaceState(null,'',location.pathname);}
+let ws,context,gain,nextTime=0,sound=false,objectUrl,decoding=false,latest=null,activeSources=new Set();
+function send(data){if(ws?.readyState===1)ws.send(JSON.stringify(data));}
+function resetAudio(){for(const source of activeSources){try{source.stop();}catch{}}activeSources.clear();nextTime=0;}
+function connect(){
+ if(!token){status.textContent='Open the complete secret URL shown on the main PC.';return;}
+ if(ws){ws.onclose=null;ws.close();}resetAudio();status.textContent='Connecting…';
+ ws=new WebSocket(`ws://${location.host}/ws?token=${encodeURIComponent(token)}`);ws.binaryType='arraybuffer';
+ ws.onopen=()=>{status.textContent='Connected';send({type:'audio',enabled:sound});};
+ ws.onclose=()=>{status.textContent='Disconnected — use Reconnect, or start a new session on the PC.';resetAudio();};
+ ws.onerror=()=>status.textContent='Connection failed. Check the link and the PC firewall.';
+ ws.onmessage=e=>{const data=new Uint8Array(e.data);if(data[0]===1){latest=data.slice(1);draw();}else if(data[0]===2)play(data);else if(data[0]===3)status.textContent=new TextDecoder().decode(data.slice(1));};
+}
+async function draw(){if(decoding||!latest)return;decoding=true;const frame=latest;latest=null;
+ const url=URL.createObjectURL(new Blob([frame],{type:'image/jpeg'}));
+ try{await new Promise((resolve,reject)=>{const image=new Image();image.onload=resolve;image.onerror=reject;image.src=url;});screen.src=url;if(objectUrl)URL.revokeObjectURL(objectUrl);objectUrl=url;status.textContent='Connected';}catch{URL.revokeObjectURL(url);}finally{decoding=false;if(latest)draw();}}
+function play(data){
+ if(!sound||!context||context.state!=='running')return;
+ const v=new DataView(data.buffer,data.byteOffset+1,data.byteLength-1),rate=v.getUint32(0,true),channels=v.getUint32(4,true),frames=v.getUint32(8,true);
+ if(channels!==2||rate<8000||rate>384000||frames<1||12+frames*channels*4!==v.byteLength)return;
+ const now=context.currentTime;
+ if(nextTime>now+0.4)resetAudio();if(nextTime<now)nextTime=now+0.08;
+ const buffer=context.createBuffer(channels,frames,rate);
+ for(let c=0;c<channels;c++){const out=buffer.getChannelData(c);for(let f=0;f<frames;f++)out[f]=v.getFloat32(12+(f*channels+c)*4,true);}
+ const source=context.createBufferSource();source.buffer=buffer;source.connect(gain);activeSources.add(source);source.onended=()=>activeSources.delete(source);source.start(nextTime);nextTime+=frames/rate;
+}
+audioButton.onclick=async()=>{try{if(!context){context=new(window.AudioContext||window.webkitAudioContext)();gain=context.createGain();gain.gain.value=+document.getElementById('volume').value;gain.connect(context.destination);}await context.resume();sound=!sound;resetAudio();send({type:'audio',enabled:sound});audioButton.textContent=sound?'Mute sound':'Enable sound';}catch(e){status.textContent='Audio unavailable: '+e.message;}};
+document.getElementById('volume').oninput=e=>{if(gain)gain.gain.value=+e.target.value;};
+function point(event){const r=screen.getBoundingClientRect();return{x:(event.clientX-r.left)/r.width,y:(event.clientY-r.top)/r.height};}
+let clickTimer;
+let dragStart=null,dragging=false,suppressClick=false,lastPoint={x:0.5,y:0.5};
+screen.addEventListener('pointerdown',e=>{if(e.button!==0)return;dragStart={x:e.clientX,y:e.clientY,point:point(e)};dragging=false;suppressClick=false;screen.setPointerCapture(e.pointerId);});
+screen.addEventListener('pointermove',e=>{lastPoint=point(e);if(!dragStart)return;if(!dragging&&Math.hypot(e.clientX-dragStart.x,e.clientY-dragStart.y)>5){dragging=true;suppressClick=true;clearTimeout(clickTimer);send({type:'down',...dragStart.point});}if(dragging)send({type:'move',...point(e)});});
+function endDrag(){if(dragging)send({type:'up'});dragStart=null;dragging=false;}
+screen.addEventListener('pointerup',endDrag);screen.addEventListener('pointercancel',endDrag);window.addEventListener('blur',endDrag);
+screen.onclick=e=>{if(suppressClick){suppressClick=false;return;}screen.focus({preventScroll:true});lastPoint=point(e);send({type:'click',...point(e),button:0});};
+screen.ondblclick=e=>e.preventDefault();
+screen.oncontextmenu=e=>{e.preventDefault();send({type:'click',...point(e),button:2});};
+screen.addEventListener('wheel',e=>{e.preventDefault();send({type:'wheel',...point(e),delta:e.deltaY});},{passive:false});
+screen.onkeydown=e=>{if(e.ctrlKey||e.altKey||e.metaKey)return;e.preventDefault();send({type:'key',key:e.key});};
+document.getElementById('size').onclick=e=>{document.body.classList.toggle('actual');e.target.textContent=document.body.classList.contains('actual')?'Fit to screen':'Actual size';};
+document.getElementById('full').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen?.();};
+document.getElementById('retry').onclick=connect;window.addEventListener('pagehide',()=>{ws?.close();resetAudio();});connect();
+document.getElementById('sendText').onclick=()=>{const field=document.getElementById('text');send({type:'text',text:field.value.slice(0,256)});field.value='';};
+document.getElementById('scrollUp').onclick=()=>send({type:'wheel',...lastPoint,delta:-1});document.getElementById('scrollDown').onclick=()=>send({type:'wheel',...lastPoint,delta:1});
+</script></html>

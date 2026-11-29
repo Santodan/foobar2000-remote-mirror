@@ -1,0 +1,7 @@
+/build/
+/dist/
+/test-host/
+/component/obj/
+/helper/bin/
+/helper/obj/
+/vendor/
