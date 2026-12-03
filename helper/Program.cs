@@ -35,8 +35,11 @@ static class Program
             if (dispatcherOwner != pid) throw new Exception("Invalid background input dispatcher.");
             using var map = MemoryMappedFile.OpenExisting(Arg("--map"), MemoryMappedFileRights.Read);
             using var view = map.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
-            using var server = new MirrorServer(hwnd, view);
-            using var ui = new ShareWindow(server);
+            var settingsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "RemoteMirror", Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(AppContext.BaseDirectory.ToUpperInvariant())))[..16], "connection.json");
+            var settings = ConnectionSettings.Load(settingsPath);
+            using var server = new MirrorServer(hwnd, view, settings.KeepUrl ? settings : null);
+            using var ui = new ShareWindow(server, settings, settingsPath);
             var timer = new System.Windows.Forms.Timer { Interval = 500 };
             timer.Tick += (_, _) => { if (parent.HasExited || view.ReadInt32(4) != 0) Application.Exit(); };
             timer.Start();
@@ -47,12 +50,36 @@ static class Program
     }
 }
 
+sealed class ConnectionSettings
+{
+    public bool KeepUrl { get; set; }
+    public int Port { get; set; }
+    public string Token { get; set; } = "";
+    public static ConnectionSettings Load(string path)
+    {
+        if (!File.Exists(path)) return new();
+        var settings = JsonSerializer.Deserialize<ConnectionSettings>(File.ReadAllText(path))
+            ?? throw new Exception("Remote Mirror connection settings are empty.");
+        if (settings.KeepUrl && (settings.Port < 1 || settings.Port > 65535 ||
+            settings.Token.Length != 48 || !settings.Token.All(Uri.IsHexDigit)))
+            throw new Exception("Remote Mirror saved URL is invalid. Check " + path);
+        return settings;
+    }
+    public void Save(string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string temporary = path + ".tmp";
+        File.WriteAllText(temporary, JsonSerializer.Serialize(this));
+        File.Move(temporary, path, true);
+    }
+}
+
 sealed class ShareWindow : Form
 {
     readonly NotifyIcon tray;
-    public ShareWindow(MirrorServer server)
+    public ShareWindow(MirrorServer server, ConnectionSettings settings, string settingsPath)
     {
-        Text = "foobar2000 Remote Mirror"; Width = 680; Height = 420;
+        Text = "foobar2000 Remote Mirror"; Width = 680; Height = 500;
         StartPosition = FormStartPosition.CenterScreen;
         var layout = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, Padding = new Padding(18), WrapContents = false, AutoScroll = true };
         layout.Controls.Add(new Label { Text = "Open one of these URLs on your other device (same network):", AutoSize = true });
@@ -62,7 +89,28 @@ sealed class ShareWindow : Form
         copy.Click += (_, _) => Clipboard.SetText(server.Urls.First()); layout.Controls.Add(copy);
         var open = new Button { Text = "Open on this PC", AutoSize = true };
         open.Click += (_, _) => Process.Start(new ProcessStartInfo(server.LocalUrl) { UseShellExecute = true }); layout.Controls.Add(open);
-        layout.Controls.Add(new Label { Text = "Keep foobar2000 restored and Windows unlocked. You can use other apps while sharing.\nThe link grants control: share it only with trusted people on your LAN.\nIf blocked, allow RemoteMirror.exe through Windows Firewall on Private networks.\nNo router port forwarding is needed. Each sharing session has a new secret link.", AutoSize = true });
+        var keepUrl = new CheckBox { Text = "Keep the same URL between sessions", AutoSize = true, Checked = settings.KeepUrl };
+        bool restoringPreference = false;
+        keepUrl.CheckedChanged += (_, _) =>
+        {
+            if (restoringPreference) return;
+            bool previous = settings.KeepUrl;
+            settings.KeepUrl = keepUrl.Checked;
+            settings.Port = server.Port;
+            settings.Token = server.LocalUrl.Split('#')[1];
+            try { settings.Save(settingsPath); }
+            catch (Exception e)
+            {
+                settings.KeepUrl = previous;
+                restoringPreference = true;
+                keepUrl.Checked = previous;
+                restoringPreference = false;
+                MessageBox.Show(this, "Could not save URL preference: " + e.Message, "Remote Mirror", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        };
+        layout.Controls.Add(keepUrl);
+        layout.Controls.Add(new Label { Text = "Checked: reuse this port and secret link next time.\nUnchecked: generate a new URL each time sharing starts (current URL stays active).\nA router DHCP reservation is needed to keep your PC's LAN IP unchanged.", AutoSize = true });
+        layout.Controls.Add(new Label { Text = "Keep foobar2000 restored and Windows unlocked. You can use other apps while sharing.\nThe link grants control: share it only with trusted people on your LAN.\nIf blocked, allow RemoteMirror.exe through Windows Firewall on Private networks.\nNo router port forwarding is needed.", AutoSize = true });
         var stop = new Button { Text = "Stop sharing", AutoSize = true };
         stop.Click += (_, _) => Application.Exit(); layout.Controls.Add(stop); Controls.Add(layout);
         var menu = new ContextMenuStrip(); menu.Items.Add("Show connection URL", null, (_, _) => { Show(); Activate(); });
@@ -87,7 +135,7 @@ sealed class MirrorServer : IDisposable
 {
     readonly nint window;
     readonly MemoryMappedViewAccessor view;
-    readonly TcpListener listener = new(IPAddress.Any, 0);
+    readonly TcpListener listener;
     readonly CancellationTokenSource stop = new();
     readonly ConcurrentDictionary<Peer, byte> peers = new();
     readonly SemaphoreSlim connections = new(12);
@@ -96,12 +144,21 @@ sealed class MirrorServer : IDisposable
     public string LocalUrl { get; }
     public string[] Urls { get; }
     public int Port { get; }
-    public MirrorServer(nint window, MemoryMappedViewAccessor view)
+    public MirrorServer(nint window, MemoryMappedViewAccessor view, ConnectionSettings? saved = null)
     {
         this.window = window; this.view = view;
         using var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("RemoteMirror.index.html")!;
         using var ms = new MemoryStream(); resource.CopyTo(ms); html = ms.ToArray();
-        listener.Start(16); Port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener = new TcpListener(IPAddress.Any, saved?.Port ?? 0);
+        listener.Server.ExclusiveAddressUse = true;
+        if (saved != null) token = saved.Token;
+        try { listener.Start(16); }
+        catch (SocketException e) when (saved != null)
+        {
+            listener.Stop();
+            throw new Exception($"Could not start Remote Mirror on saved port {saved.Port}. It may be occupied by another application. Free the port and try again. The saved URL has not been changed.", e);
+        }
+        Port = ((IPEndPoint)listener.LocalEndpoint).Port;
         LocalUrl = $"http://127.0.0.1:{Port}/#{token}";
         Urls = NetworkInterface.GetAllNetworkInterfaces().Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
             .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address)

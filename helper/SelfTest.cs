@@ -57,6 +57,40 @@ static class SelfTest
                 log.Add("PASS: native window capture produces a decodable JPEG at window dimensions");
                 using var map = MemoryMappedFile.CreateNew("Local\\remote-mirror-test-" + Guid.NewGuid(), 64 + 64 * 65536);
                 using var view = map.CreateViewAccessor();
+                string settingsPath = Path.Combine(Path.GetTempPath(), "remote-mirror-settings-" + Guid.NewGuid(), "connection.json");
+                try
+                {
+                    if (ConnectionSettings.Load(settingsPath).KeepUrl) throw new Exception("Fresh settings must use new URLs");
+                    string originalUrl;
+                    var saved = new ConnectionSettings { KeepUrl = true };
+                    using (var first = new MirrorServer(form.Handle, view))
+                    {
+                        originalUrl = first.LocalUrl;
+                        saved.Port = first.Port;
+                        saved.Token = originalUrl.Split('#')[1];
+                        saved.Save(settingsPath);
+                    }
+                    saved = ConnectionSettings.Load(settingsPath);
+                    using (var restarted = new MirrorServer(form.Handle, view, saved))
+                    {
+                        if (restarted.LocalUrl != originalUrl) throw new Exception("Saved URL changed on restart");
+                        bool blocked = false;
+                        try { using var duplicate = new MirrorServer(form.Handle, view, saved); }
+                        catch (Exception e) when (e.InnerException is SocketException) { blocked = true; }
+                        if (!blocked) throw new Exception("Occupied saved port was not rejected");
+                    }
+                    saved.KeepUrl = false;
+                    saved.Save(settingsPath);
+                    if (ConnectionSettings.Load(settingsPath).KeepUrl) throw new Exception("New URL preference was not saved");
+                    using var fresh = new MirrorServer(form.Handle, view);
+                    if (fresh.LocalUrl.Split('#')[1] == saved.Token) throw new Exception("Fresh secret was reused");
+                    log.Add("PASS: URL preference persists, saved URL survives restart, occupied port is rejected, and fresh secrets rotate");
+                }
+                finally
+                {
+                    if (File.Exists(settingsPath)) File.Delete(settingsPath);
+                    Directory.Delete(Path.GetDirectoryName(settingsPath)!);
+                }
                 using var server = new MirrorServer(form.Handle, view);
                 using var http = new HttpClient();
                 var response = await http.GetAsync(server.LocalUrl.Split('#')[0]);

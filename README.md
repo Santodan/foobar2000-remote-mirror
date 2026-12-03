@@ -4,7 +4,11 @@ A Windows x86 component targeting foobar2000 **2.24.5**. Open its secret LAN URL
 
 The interface is a live image of your existing foobar2000 window, including its current theme and panels. The component captures audio through foobar2000's playback stream API; it does not record other applications or the microphone.
 
-## Version 0.1.1: background control
+## Version 1.0.0: persistent connection URLs
+
+The connection window now offers **Keep the same URL between sessions**. Enable it to reuse the current port and secret link across restarts, or leave it disabled to generate a fresh URL on each start. Reserve the PC's LAN IP in your router to keep the complete URL stable. An occupied saved port produces an error rather than silently changing the link.
+
+### Background control
 
 Remote clicks, text and slider dragging now go through an in-process input dispatcher. It blocks control-induced focus/activation while handling a remote message. The helper no longer calls `SetForegroundWindow`, `SetCursorPos`, or `SendInput`. foobar2000 can remain behind another application while you control it from the browser.
 
@@ -15,14 +19,18 @@ Install this package through Components and restart foobar2000 to update both th
 Download the `.fb2k-component` installer from [Releases](https://github.com/Santodan/foobar2000-remote-mirror/releases). You do not need to build the source to install it.
 
 1. In foobar2000, open **File → Preferences → Components → Install…**.
-2. Select the downloaded `foo_remote_mirror-0.1.1.fb2k-component`, apply the change, and restart foobar2000.
+2. Select the downloaded `foo_remote_mirror-1.0.0.fb2k-component`, apply the change, and restart foobar2000.
 3. Select **File → Start Remote Mirror**.
 4. Copy a LAN URL from the connection window. Open the complete URL, including everything after `#`, on the second device connected to the same network.
 5. Click **Enable sound** in the browser. Browsers require this user action before playing audio.
 
 If Windows Firewall asks, allow **RemoteMirror.exe** on **Private networks**. Do not configure router port forwarding. Guest Wi-Fi networks with device isolation cannot connect to the main PC. The component accepts loopback and private IPv4 clients. Publicly routed LAN address ranges and IPv6-only networks are not supported in this version.
 
-Closing the connection window hides it in the notification area. Its tray icon can show the connection URL or stop sharing. **File → Stop Remote Mirror** also stops the session. Sharing stops when foobar2000 exits. Starting a new session creates a new port and secret link. It does not start automatically with foobar2000.
+Closing the connection window hides it in the notification area. Its tray icon can show the connection URL or stop sharing. **File → Stop Remote Mirror** also stops the session. Sharing stops when foobar2000 exits. It does not start automatically with foobar2000.
+
+By default, each start creates a new port and secret link. Enable **Keep the same URL between sessions** in the connection window to save the current port and secret for future starts, including after restarting foobar2000 or Windows. Uncheck it to generate new URLs on subsequent starts; the current session is not interrupted. Preferences are stored under `%LOCALAPPDATA%\RemoteMirror`, separately for each helper installation directory.
+
+For a truly stable LAN URL, reserve your PC's IP address in your router's DHCP settings. The plugin cannot prevent IP address changes. If the saved port is unavailable, starting sharing reports an error instead of silently changing the URL. A saved link continues to grant access: to replace it, uncheck the option, stop and start sharing, then check the option again to save the new link.
 
 The helper includes its own x86 .NET runtime. No Python, FFmpeg, web server, browser extension, or separate .NET installation is needed.
 

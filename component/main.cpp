@@ -6,7 +6,7 @@
 #include <algorithm>
 #include "background_input.h"
 
-DECLARE_COMPONENT_VERSION("Remote Mirror", "0.1.1", "Browser window mirroring and background control with foobar2000 audio streaming. Windows x86.");
+DECLARE_COMPONENT_VERSION("Remote Mirror", "1.0.0", "Browser window mirroring and background control with foobar2000 audio streaming. Windows x86.");
 VALIDATE_COMPONENT_FILENAME("foo_remote_mirror.dll");
 
 namespace {

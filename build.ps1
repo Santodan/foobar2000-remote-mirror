@@ -36,6 +36,6 @@ try {
     Copy-Item -LiteralPath (Join-Path $nugetRoot ($desktop.ToLowerInvariant() + '/LICENSE')) -Destination (Join-Path $stage 'windowsdesktop-license.txt')
     $files = 'foo_remote_mirror.dll','RemoteMirror.exe','README.md','foobar2000-SDK-license.txt','dotnet-license.txt','dotnet-third-party-notices.txt','windowsdesktop-license.txt' | ForEach-Object { Join-Path $stage $_ }
     Compress-Archive -LiteralPath $files -DestinationPath build\foo_remote_mirror.zip -Force
-    Copy-Item -LiteralPath build\foo_remote_mirror.zip -Destination dist\foo_remote_mirror-0.1.1.fb2k-component -Force
-    Write-Output "Created: $(Join-Path $projectRoot 'dist\foo_remote_mirror-0.1.1.fb2k-component')"
+    Copy-Item -LiteralPath build\foo_remote_mirror.zip -Destination dist\foo_remote_mirror-1.0.0.fb2k-component -Force
+    Write-Output "Created: $(Join-Path $projectRoot 'dist\foo_remote_mirror-1.0.0.fb2k-component')"
 } finally { Pop-Location }
