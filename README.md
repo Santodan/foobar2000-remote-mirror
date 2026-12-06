@@ -36,7 +36,9 @@ The helper includes its own x86 .NET runtime. No Python, FFmpeg, web server, bro
 
 ## Browser controls
 
-- Click or tap the mirrored interface to activate its controls. Double-click to open or play items. Right-click opens context menus.
+- Click or tap the mirrored interface to activate its controls. Double-click to open or play items. Click native menu-bar items or right-click for context menus: their native commands, submenus, enabled states and checkmarks are rendered in the browser, without opening a blocking Windows popup on the host. Use arrows, Enter, Escape or **Dismiss menu** to navigate or cancel. Disconnection, a hidden browser page, or five seconds without a browser heartbeat cancels an abandoned menu.
+- Dialogs opened by commands appear in the mirror. Click their fields or use **Send text**; **Close dialog** closes the topmost owned dialog, never the main player window.
+- Use **Search music** or **Ctrl+F** in the browser to run foobar2000's native playlist Search command directly, without opening the Edit menu. Its owned search window is included in the mirror, and the helper selects its text field for keyboard input and **Send text**. Both the component and helper must be updated. This searches the current playlist, not the entire media library.
 - Drag seek and volume sliders with a mouse. Mouse wheel events scroll the panel under the pointer. On a touchscreen, tap a panel and use the browser page's **Scroll up/down** buttons.
 - Select a control in the mirrored image to send ordinary letters, numbers, Space, Enter, Escape, arrows, and navigation keys. The remote text field sends Unicode text into the selected foobar2000 field. System shortcuts and Ctrl/Alt/Windows combinations are not forwarded.
 - **Fit to screen / Actual size** changes the image size. Fullscreen depends on browser support.
@@ -45,7 +47,7 @@ The helper includes its own x86 .NET runtime. No Python, FFmpeg, web server, bro
 ## Conditions and limitations
 
 - Keep the main Windows session unlocked and foobar2000 restored (not minimized). It can remain covered by other applications. Remote input targets its controls directly and does not move the physical mouse. Use one controlling browser at a time.
-- The main window and its visible owned dialogs are captured. Native titlebar and menu-bar clicks are deliberately not forwarded, because those operations can activate the application. Some custom controls or shortcuts that require real foreground focus may not respond to background messages; there is no foreground-input fallback. Some hardware-accelerated/custom panels may not support Windows `PrintWindow` capture and can appear blank; custom themes need testing on the actual installation.
+- The main window and its visible owned dialogs are captured. Native menu-bar items are supported; titlebars, window borders and system menus remain excluded. Menu support intercepts imported Windows `TrackPopupMenu` / `TrackPopupMenuEx` calls during remote input. Custom-drawn/nonstandard menus, dynamically resolved popup APIs, and owner-drawn entries without text may not be represented correctly. Some custom controls or shortcuts that require real foreground focus may not respond to background messages; there is no foreground-input fallback. Some hardware-accelerated/custom panels may not support Windows `PrintWindow` capture and can appear blank; custom themes need testing on the actual installation.
 - Images update approximately six times per second. Visualizations will be less fluid than on the PC. Audio has network/browser buffering latency and is not synchronized precisely with the main speakers.
 - Audio uses uncompressed 32-bit floating-point stereo PCM at the source sample rate. Mono is duplicated; multichannel playback forwards its first two channels rather than downmixing. Browser playback currently accepts rates from 8–384 kHz, subject to browser support. At 48 kHz, audio alone uses about 3.1 Mbit/s. Images add variable bandwidth.
 - Background playback and playback with the second device locked depend on that device's browser and power policies. This version does not promise continuous mobile background playback.
@@ -78,7 +80,7 @@ After building the source (including `RemoteInputTest.dll`), run `dist/RemoteMir
 Validation performed during development:
 
 - Native Release Win32 build and self-contained win-x86 helper publication passed.
-- All ten integration checks passed, including covered-window clicking, Unicode and ordinary keyboard text, slider dragging, unchanged foreground window and unchanged local cursor.
+- All fifteen integration checks passed, including browser-rendered menu-bar commands, context submenus, owned Search dialog capture and Unicode input, remote dialog closing, cancellation and heartbeat expiry, covered-window clicking, ordinary keyboard text, slider dragging, unchanged foreground window and unchanged local cursor. Menu coverage uses a native regression fixture; actual foobar2000 menus and third-party panels still need runtime validation.
 - An isolated portable copy of the installed foobar2000 **2.24.5** loaded the component and launched the helper through **Start Remote Mirror**.
 - A WAV played by that real player produced 48 kHz stereo audio packets at the authenticated WebSocket endpoint.
 

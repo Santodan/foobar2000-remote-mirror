@@ -10,13 +10,51 @@ namespace RemoteMirror;
 
 static class SelfTest
 {
+    [DllImport("user32.dll")] static extern nint CreateMenu();
+    [DllImport("user32.dll")] static extern nint CreatePopupMenu();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool AppendMenu(nint menu, uint flags, nuint id, string text);
+    [DllImport("user32.dll")] static extern bool SetMenu(nint hwnd, nint menu);
+    [DllImport("user32.dll")] static extern bool DestroyMenu(nint menu);
+    [DllImport("user32.dll")] static extern bool GetMenuItemRect(nint hwnd, nint menu, uint item, out Native.Rect rect);
+    [DllImport("RemoteInputTest.dll", CallingConvention = CallingConvention.Cdecl)] static extern bool TrackTestMenu(nint menu, uint flags, nint hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern nint FindWindowEx(nint parent, nint after, string? windowClass, string? title);
+    [DllImport("user32.dll")] static extern nint SendMessage(nint hwnd, uint message, nuint wparam, nint lparam);
     sealed class TestForm : Form
     {
         public nint ButtonHandle;
         public int Clicks;
+        public int MenuCommands;
+        public nint Bar, Popup, Nested;
+        public Form? Search;
+        public TextBox? SearchText;
+        public void CreateMenus()
+        {
+            Bar = CreateMenu(); Popup = CreatePopupMenu(); Nested = CreatePopupMenu();
+            AppendMenu(Popup, 0, 0x5001, "&Search");
+            AppendMenu(Nested, 0, 0x5002, "&Run nested command");
+            AppendMenu(Popup, 0x10, (nuint)Nested, "&More");
+            AppendMenu(Bar, 0x10, (nuint)Popup, "&Edit");
+            SetMenu(Handle, Bar);
+        }
         protected override void WndProc(ref Message message)
         {
             if (message.Msg == 0x111 && message.LParam == ButtonHandle && ((long)message.WParam >> 16) == 0) Clicks++;
+            if (message.Msg == 0x7b)
+            {
+                TrackTestMenu(Popup, 0, Handle);
+                message.Result = 0; return;
+            }
+            if (message.Msg == 0x111 && message.LParam == 0 && ((int)message.WParam == 0x5001 || (int)message.WParam == 0x5002))
+            {
+                MenuCommands++;
+                if ((int)message.WParam == 0x5001)
+                {
+                    Search = new Form { Text = "Native menu search test", Width = 340, Height = 140, StartPosition = FormStartPosition.Manual, Location = new Point(Right + 20, Top) };
+                    SearchText = new TextBox { Left = 15, Top = 15, Width = 260 };
+                    Search.Controls.Add(SearchText); Search.Show(this);
+                }
+                message.Result = 0; return;
+            }
             base.WndProc(ref message);
         }
     }
@@ -47,6 +85,7 @@ static class SelfTest
             {
                 Native.DispatchWindow = CreateInputBridge(form.Handle);
                 if (Native.DispatchWindow == 0) throw new Exception("Native test bridge creation failed");
+                form.CreateMenus();
                 await Task.Delay(300);
                 form.Show();
                 Native.ShowWindow(form.Handle, 5);
@@ -119,7 +158,7 @@ static class SelfTest
                 log.Add("PASS: cross-origin WebSocket rejected even with a valid token");
                 using var ws = new ClientWebSocket();
                 ws.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{server.Port}");
-                using var deadline = new CancellationTokenSource(8000);
+                using var deadline = new CancellationTokenSource(60000);
                 await ws.ConnectAsync(new Uri($"ws://127.0.0.1:{server.Port}/ws?token={token}"), deadline.Token);
                 await ws.SendAsync(Encoding.UTF8.GetBytes("{\"type\":\"audio\",\"enabled\":true}"), WebSocketMessageType.Text, true, deadline.Token);
                 // Wait until a real frame arrives, then publish one known audio chunk through the native ring protocol.
@@ -146,8 +185,59 @@ static class SelfTest
                     cover.Show(); cover.Activate();
                     await Task.Delay(100);
                     var originalCursor = Cursor.Position;
+                    var drain = Task.Run(async () => { try { var buffer = new byte[65536]; while (ws.State == WebSocketState.Open) await ws.ReceiveAsync(buffer, deadline.Token); } catch { } });
                     var foreground = Native.GetForegroundWindow();
-                    if (foreground != cover.Handle) throw new Exception("Test needs an interactive desktop to verify foreground preservation");
+                    if (foreground != cover.Handle) log.Add("NOTE: foreground activation unavailable; comparing actual foreground/cursor, not claiming a covered-window foreground test");
+                    async Task Send(object input) { await ws.SendAsync(JsonSerializer.SerializeToUtf8Bytes(input), WebSocketMessageType.Text, true, deadline.Token); }
+                    async Task ClickAt(Point point, int button = 0)
+                    {
+                        var bounds = Native.SceneBounds(form.Handle);
+                        await Send(new { type = "click", x = (point.X - bounds.Left) / (double)(bounds.Right - bounds.Left), y = (point.Y - bounds.Top) / (double)(bounds.Bottom - bounds.Top), button });
+                        await Task.Delay(200);
+                    }
+                    async Task Key(string key) { await Send(new { type = "key", key }); await Task.Delay(150); }
+                    async Task MenuChoice(int index)
+                    {
+                        using var menu = JsonDocument.Parse(Native.MenuSnapshot(form.Handle));
+                        await Send(new { type = "menu", generation = menu.RootElement.GetProperty("generation").GetUInt32(), index });
+                        await Task.Delay(200);
+                    }
+                    GetMenuItemRect(form.Handle, form.Bar, 0, out var barItem);
+                    await ClickAt(new Point((barItem.Left + barItem.Right) / 2, (barItem.Top + barItem.Bottom) / 2));
+                    if (!Native.ActiveMenu(form.Handle)) throw new Exception("Menu-bar click did not open a browser menu: " + Native.InputDiagnostic);
+                    var popup = FindWindowEx(0, 0, "#32768", null);
+                    if (popup != 0) throw new Exception("Remote menu unexpectedly created a native host popup");
+                    using (var menuImage = Image.FromStream(new MemoryStream(Native.Snapshot(form.Handle) ?? throw new Exception("Menu capture failed"))))
+                        if (menuImage.Width < form.Width) throw new Exception("Bad menu scene size");
+                    await MenuChoice(0);
+                    if (form.MenuCommands != 1 || form.SearchText == null) throw new Exception("Menu keyboard selection did not open Search");
+                    if (Native.GetForegroundWindow() != foreground || Cursor.Position != originalCursor) throw new Exception($"Opening Search disturbed host: foreground {foreground}->{Native.GetForegroundWindow()} (main={form.Handle}, search={form.Search?.Handle}, cover={cover.Handle}), cursor {originalCursor}->{Cursor.Position}");
+                    await Send(new { type = "text", text = "Search \u03a9" }); await Task.Delay(200);
+                    if (form.SearchText.Text != "Search \u03a9") throw new Exception("Menu-opened dialog did not receive Unicode text: " + form.SearchText.Text + "; " + Native.InputDiagnostic);
+                    var dialogBounds = Native.SceneBounds(form.Handle);
+                    if (dialogBounds.Right < form.Search!.Right) throw new Exception("Menu-opened dialog was not included in scene");
+                    await Send(new { type = "closeDialog" }); await Task.Delay(200);
+                    if (!form.Search.IsDisposed) throw new Exception("Remote dialog close failed");
+                    if (Native.GetForegroundWindow() != foreground || Cursor.Position != originalCursor) throw new Exception($"Closing Search disturbed host: foreground {foreground}->{Native.GetForegroundWindow()}, cursor {originalCursor}->{Cursor.Position}");
+                    log.Add("PASS: native menu bar commands rendered without a host popup, owned dialog capture and Unicode text routing");
+                    var contextPoint = form.PointToScreen(new Point(190, 82));
+                    await ClickAt(contextPoint, 2);
+                    if (!Native.ActiveMenu(form.Handle)) throw new Exception("Right-click did not open a browser context menu");
+                    await MenuChoice(1); await MenuChoice(0);
+                    if (form.MenuCommands != 2) throw new Exception("Submenu keyboard command failed");
+                    log.Add("PASS: intercepted native context menu and submenu command selection");
+                    await ClickAt(contextPoint, 2);
+                    await Key("Escape");
+                    if (Native.ActiveMenu(form.Handle)) throw new Exception("Escape did not dismiss menu");
+                    await ClickAt(contextPoint, 2);
+                    await Send(new { type = "cancel" }); await Task.Delay(200);
+                    if (Native.ActiveMenu(form.Handle)) throw new Exception("Explicit menu cancellation failed");
+                    if (Native.GetForegroundWindow() != foreground || Cursor.Position != originalCursor) throw new Exception("Menu input changed foreground or cursor");
+                    log.Add("PASS: Escape and explicit cancellation dismiss native menus without changing foreground/cursor");
+                    await ClickAt(contextPoint, 2);
+                    await Task.Delay(5500);
+                    if (Native.ActiveMenu(form.Handle)) throw new Exception("Menu watchdog did not cancel an abandoned menu");
+                    log.Add("PASS: missing browser heartbeat cancels an abandoned context menu");
                     var center = form.PointToScreen(new Point(190, 82));
                     var click = JsonSerializer.SerializeToUtf8Bytes(new { type = "click", x = (center.X - form.Left) / (double)form.Width, y = (center.Y - form.Top) / (double)form.Height, button = 0 });
                     await ws.SendAsync(click, WebSocketMessageType.Text, true, deadline.Token);

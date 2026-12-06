@@ -1,5 +1,6 @@
 #include <SDK/foobar2000.h>
 #include <SDK/playback_stream_capture.h>
+#include <SDK/menu_helpers.h>
 #include <windows.h>
 #include <shellapi.h>
 #include <string>
@@ -66,7 +67,8 @@ void start() {
   return;
  }
  stop();
- inputWindow = background_input::create(core_api::get_main_window());
+  background_input::openSearch = []() { return standard_commands::main_playlist_search(); };
+  inputWindow = background_input::create(core_api::get_main_window());
  if (!inputWindow) { popup_message::g_show("Cannot create the background input dispatcher.", "Remote Mirror"); return; }
  GUID id; CoCreateGuid(&id); wchar_t guid[40]; StringFromGUID2(id, guid, 40);
  std::wstring name = L"Local\\foobar-remote-" + std::wstring(guid);

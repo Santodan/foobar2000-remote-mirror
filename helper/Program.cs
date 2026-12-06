@@ -237,7 +237,7 @@ sealed class MirrorServer : IDisposable
                 else Native.Input(window, root);
             }
         }
-        finally { Native.ReleaseMouse(); peers.TryRemove(peer, out _); session.Cancel(); peer.Socket.Abort(); try { await send; } catch { } }
+        finally { Native.CancelMenu(window); Native.ReleaseMouse(); peers.TryRemove(peer, out _); session.Cancel(); peer.Socket.Abort(); try { await send; } catch { } }
     }
     async Task Capture()
     {
@@ -252,6 +252,9 @@ sealed class MirrorServer : IDisposable
                         byte[]? jpg = Native.Snapshot(window);
                         if (jpg != null) { var packet = new byte[jpg.Length + 1]; packet[0] = 1; jpg.CopyTo(packet, 1); Broadcast(packet, false); }
                         else Broadcast(Encoding.UTF8.GetBytes("\x03Keep foobar2000 visible and Windows unlocked."), false);
+                        var menu = Native.MenuSnapshot(window);
+                        var menuPacket = new byte[menu.Length + 1]; menuPacket[0] = 4;
+                        menu.CopyTo(menuPacket, 1); Broadcast(menuPacket, false);
                     }
                     catch (Exception e) { Debug.WriteLine(e.Message); }
                 }
@@ -286,7 +289,7 @@ sealed class MirrorServer : IDisposable
         catch (ObjectDisposedException) { }
     }
     void Broadcast(byte[] packet, bool audio) { foreach (var peer in peers.Keys) if (!audio || peer.Audio) peer.Queue.Writer.TryWrite(packet); }
-    public void Dispose() { Native.ReleaseMouse(); stop.Cancel(); listener.Stop(); foreach (var peer in peers.Keys) peer.Dispose(); }
+    public void Dispose() { Native.CancelMenu(window); Native.ReleaseMouse(); stop.Cancel(); listener.Stop(); foreach (var peer in peers.Keys) peer.Dispose(); }
 }
 
 static class Native
@@ -305,6 +308,10 @@ static class Native
     [DllImport("user32.dll")] static extern nint GetWindow(nint hwnd, uint command);
     [DllImport("user32.dll")] static extern bool ScreenToClient(nint hwnd, ref Point point);
     [DllImport("user32.dll")] static extern nint ChildWindowFromPointEx(nint hwnd, Point point, uint flags);
+    [DllImport("user32.dll")] static extern nint GetAncestor(nint hwnd, uint flags);
+    [DllImport("user32.dll")] static extern nint GetMenu(nint hwnd);
+    [DllImport("user32.dll")] static extern int GetMenuItemCount(nint menu);
+    [DllImport("user32.dll")] static extern bool GetMenuItemRect(nint hwnd, nint menu, uint item, out Rect rect);
     [StructLayout(LayoutKind.Sequential)] struct InputPacket { public uint Target, Message, Wparam; public int Lparam; }
     [StructLayout(LayoutKind.Sequential)] struct CopyData { public nuint Protocol; public int Size; public nint Data; }
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern nint SendMessageTimeout(nint hwnd, uint message, nuint wparam, ref CopyData data, uint flags, uint timeout, out nuint result);
@@ -317,15 +324,20 @@ static class Native
         try
         {
             Marshal.StructureToPtr(packet, memory, false);
-            var data = new CopyData { Protocol = 0x524d0001, Size = Marshal.SizeOf<InputPacket>(), Data = memory };
-            return SendMessageTimeout(DispatchWindow, 0x4a, 0, ref data, 2, 200, out var result) != 0 && result == 1;
+            var data = new CopyData { Protocol = 0x524d0002, Size = Marshal.SizeOf<InputPacket>(), Data = memory };
+            var sent = SendMessageTimeout(DispatchWindow, 0x4a, 0, ref data, 2, 200, out var result);
+            BridgeDiagnostic = $"sent={sent} result={result} error={Marshal.GetLastPInvokeError()} rootOwner={GetAncestor(target, 3)}";
+            return sent != 0 && result == 1;
         }
         finally { Marshal.FreeHGlobal(memory); }
     }
     [DllImport("user32.dll")] static extern uint GetDoubleClickTime();
     public static string InputDiagnostic = "No input received";
+    static string BridgeDiagnostic = "";
     delegate bool EnumProc(nint hwnd, nint param);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, nint param);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(nint hwnd, EnumProc callback, nint param);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(nint hwnd, StringBuilder name, int count);
     static nint dragTarget, keyboardTarget, lastClickTarget;
     static Point dragPoint, lastClickPoint;
     static long lastClickTime;
@@ -336,12 +348,38 @@ static class Native
         return false;
     }
     static readonly object inputLock = new();
+    static string WindowClass(nint hwnd)
+    {
+        var name = new StringBuilder(128); GetClassName(hwnd, name, name.Capacity); return name.ToString();
+    }
+    internal static byte[] MenuSnapshot(nint hwnd)
+    {
+        try
+        {
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            using var map = MemoryMappedFile.OpenExisting($"Local\\foobar.RemoteMirror.Menu.v2.{pid}.{unchecked((uint)(int)DispatchWindow)}", MemoryMappedFileRights.Read);
+            using var view = map.CreateViewAccessor(0, 65536, MemoryMappedFileAccess.Read);
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                int sequence = view.ReadInt32(0);
+                if ((sequence & 1) != 0) continue;
+                int length = view.ReadInt32(4);
+                if (length < 0 || length > 65528) break;
+                byte[] json = new byte[length]; view.ReadArray(8, json, 0, length);
+                Thread.MemoryBarrier();
+                if (sequence == view.ReadInt32(0)) return json;
+            }
+        }
+        catch (FileNotFoundException) { }
+        return Encoding.UTF8.GetBytes("{\"open\":false}");
+    }
+    public static void CancelMenu(nint hwnd) { lock (inputLock) PostMessage(hwnd, 0x8525, 0, 0); }
     static List<(nint Window, Rect Bounds)> Scene(nint hwnd, out Rect bounds)
     {
         GetWindowRect(hwnd, out bounds);
         GetWindowThreadProcessId(hwnd, out uint pid);
         var extra = new List<(nint, Rect)>();
-        EnumWindows((other, _) =>
+        EnumWindows((other, unused) =>
         {
             if (other != hwnd && OwnedBy(other, hwnd) && IsWindowVisible(other) && !IsIconic(other))
             {
@@ -355,6 +393,8 @@ static class Native
         foreach (var (_, rect) in extra) { bounds.Left = Math.Min(bounds.Left, rect.Left); bounds.Top = Math.Min(bounds.Top, rect.Top); bounds.Right = Math.Max(bounds.Right, rect.Right); bounds.Bottom = Math.Max(bounds.Bottom, rect.Bottom); }
         return windows;
     }
+    internal static Rect SceneBounds(nint hwnd) { Scene(hwnd, out var bounds); return bounds; }
+    internal static bool ActiveMenu(nint hwnd) { using var menu = JsonDocument.Parse(MenuSnapshot(hwnd)); return menu.RootElement.GetProperty("open").GetBoolean(); }
     public static byte[]? Snapshot(nint hwnd)
     {
         if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return null;
@@ -407,18 +447,58 @@ static class Native
     static void InputLocked(nint hwnd, JsonElement input)
     {
         string? type = input.GetProperty("type").GetString();
+        if (type == "heartbeat") { PostMessage(hwnd, 0x8526, 0, 0); return; }
+        if (type == "cancel") { ReleaseMouse(); CancelMenu(hwnd); return; }
+        if (type == "menu")
+        {
+            uint generation = input.GetProperty("generation").GetUInt32();
+            int index = input.GetProperty("index").GetInt32();
+            PostMessage(hwnd, 0x8528, generation, index); return;
+        }
         if (type == "up") { ReleaseMouse(); return; }
         if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
+        if (type == "search")
+        {
+            ReleaseMouse();
+            if (!PostMessage(hwnd, 0x8524, 0, 0))
+            {
+                InputDiagnostic = "Search command failed; update both the component and helper.";
+                return;
+            }
+            // The UI thread processes Search asynchronously. Pick its edit field
+            // from the visible scene when subsequent text/keyboard input arrives.
+            keyboardTarget = 0;
+            return;
+        }
         var windows = Scene(hwnd, out var bounds);
+        if (type == "closeDialog")
+        {
+            nint dialog = windows[^1].Window;
+            if (dialog != hwnd) { ReleaseMouse(); PostMessage(dialog, 0x10, 0, 0); keyboardTarget = 0; }
+            return;
+        }
         GetWindowThreadProcessId(hwnd, out uint pid);
         if (type == "key" || type == "text")
         {
-            nint target = BelongsTo(keyboardTarget, pid) ? keyboardTarget : hwnd;
+            nint top = windows.LastOrDefault(item => WindowClass(item.Window) != "#32768").Window;
+            nint target = BelongsTo(keyboardTarget, pid) && GetAncestor(keyboardTarget, 2) == top ? keyboardTarget : top;
+            if (target != hwnd && target == top)
+            {
+                EnumChildWindows(top, (child, _) =>
+                {
+                    if (IsWindowVisible(child) && WindowClass(child).Contains("EDIT", StringComparison.OrdinalIgnoreCase)) { target = child; return false; }
+                    return true;
+                }, 0);
+                keyboardTarget = target;
+            }
+            if (ActiveMenu(hwnd)) { if (type == "key" && input.GetProperty("key").GetString() == "Escape") CancelMenu(hwnd); return; }
             if (type == "text")
             {
                 var text = input.GetProperty("text").GetString() ?? "";
                 if (text.Length > 256) return;
-                foreach (char ch in text.Where(c => !char.IsControl(c))) PostMessage(target, 0x102, ch, 1);
+                bool posted = true;
+                foreach (char ch in text.Where(c => !char.IsControl(c))) posted &= PostMessage(target, 0x102, ch, 1);
+                InputDiagnostic = $"text target={target} class={WindowClass(target)} top={top} posted={posted} windows={windows.Count} bridge={BridgeDiagnostic}";
                 return;
             }
             string key = input.GetProperty("key").GetString() ?? "";
@@ -450,8 +530,18 @@ static class Native
         }
         if (!BelongsTo(hit, pid)) return;
         var client = point; ScreenToClient(hit, ref client); GetClientRect(hit, out var area);
-        // Native titlebars and menu bars can activate the application; never synthesize nonclient input.
-        if (client.X < 0 || client.Y < 0 || client.X >= area.Right || client.Y >= area.Bottom) return;
+        // Permit only an actual menu-bar item, never titlebars, system menus,
+        // resizing borders, or other nonclient operations.
+        if (client.X < 0 || client.Y < 0 || client.X >= area.Right || client.Y >= area.Bottom)
+        {
+            nint menu = GetMenu(hit);
+            bool onMenu = false;
+            for (uint i = 0; i < GetMenuItemCount(menu); i++)
+                if (GetMenuItemRect(hit, menu, i, out var item) && point.X >= item.Left && point.X < item.Right && point.Y >= item.Top && point.Y < item.Bottom) { onMenu = true; break; }
+            if (onMenu && (type == "click" || type == "down")) { ReleaseMouse(); bool posted = PostMessage(hit, 0xa1, 5, Position(point)); InputDiagnostic = $"menu-bar target={hit} posted={posted} point={point.X},{point.Y}"; }
+            else InputDiagnostic = $"nonclient rejected target={hit} menu={menu} point={point.X},{point.Y} client={client.X},{client.Y}";
+            return;
+        }
         if (type == "move")
         {
             nint target = BelongsTo(dragTarget, pid) ? dragTarget : hit;
